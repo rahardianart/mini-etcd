@@ -1,0 +1,20 @@
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Claude Code
+.claude/
+
+# Data directory
+data/
+*.aof
+
+# Binary
+mini-etcd
+*.exe
+
+# OS files
+.DS_Store
+Thumbs.db
