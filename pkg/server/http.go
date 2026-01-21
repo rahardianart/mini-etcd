@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -10,21 +11,24 @@ import (
 	"strings"
 
 	"github.com/rahardianart/mini-etcd/pkg/store"
+	"github.com/rahardianart/mini-etcd/pkg/watch"
 )
 
 // Server handles HTTP requests for the KV store
 type Server struct {
-	store  *store.MVCCStore
-	mux    *http.ServeMux
-	logger *log.Logger
+	store    *store.MVCCStore
+	watchHub *watch.WatchHub
+	mux      *http.ServeMux
+	logger   *log.Logger
 }
 
-// NewServer creates a new HTTP server with the given store
-func NewServer(s *store.MVCCStore, logger *log.Logger) *Server {
+// NewServer creates a new HTTP server with the given store and watch hub
+func NewServer(s *store.MVCCStore, hub *watch.WatchHub, logger *log.Logger) *Server {
 	srv := &Server{
-		store:  s,
-		mux:    http.NewServeMux(),
-		logger: logger,
+		store:    s,
+		watchHub: hub,
+		mux:      http.NewServeMux(),
+		logger:   logger,
 	}
 	srv.routes()
 	return srv
@@ -36,6 +40,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/kv/", s.handleKV)
 	s.mux.HandleFunc("/kv", s.handleListKeys)
 	s.mux.HandleFunc("/compact", s.handleCompact)
+	s.mux.HandleFunc("/watch/", s.handleWatch)
+	s.mux.HandleFunc("/watch", s.handleWatch)
 }
 
 // ServeHTTP implements http.Handler
@@ -325,4 +331,93 @@ func (s *Server) errorResponse(w http.ResponseWriter, status int, message string
 func (s *Server) methodNotAllowed(w http.ResponseWriter, allowed []string) {
 	w.Header().Set("Allow", strings.Join(allowed, ", "))
 	s.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
+}
+
+// WatchEventResponse is the JSON response for watch events
+type WatchEventResponse struct {
+	Type           string `json:"type"`
+	Key            string `json:"key"`
+	Value          string `json:"value,omitempty"` // base64 encoded
+	CreateRevision int64  `json:"create_revision,omitempty"`
+	ModRevision    int64  `json:"mod_revision,omitempty"`
+	Version        int64  `json:"version,omitempty"`
+	PrevValue      string `json:"prev_value,omitempty"` // base64 encoded
+}
+
+// handleWatch handles GET /watch/{key} with Server-Sent Events
+func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.methodNotAllowed(w, []string{http.MethodGet})
+		return
+	}
+
+	// Extract key from path
+	key := strings.TrimPrefix(r.URL.Path, "/watch/")
+	prefix := r.URL.Query().Get("prefix") == "true"
+
+	var startRev int64
+	if revStr := r.URL.Query().Get("revision"); revStr != "" {
+		var err error
+		startRev, err = strconv.ParseInt(revStr, 10, 64)
+		if err != nil {
+			s.errorResponse(w, http.StatusBadRequest, "invalid revision")
+			return
+		}
+	}
+
+	// Set SSE headers
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		s.errorResponse(w, http.StatusInternalServerError, "streaming not supported")
+		return
+	}
+
+	// Create watcher
+	watcher := s.watchHub.Watch(key, prefix, startRev)
+	defer watcher.Cancel()
+
+	s.logger.Printf("Watch started: key=%s prefix=%v startRev=%d", key, prefix, startRev)
+
+	// Send initial connected event
+	fmt.Fprintf(w, "event: connected\ndata: {\"watching\":\"%s\",\"prefix\":%v}\n\n", key, prefix)
+	flusher.Flush()
+
+	// Stream events
+	for {
+		select {
+		case event, ok := <-watcher.Events():
+			if !ok {
+				return
+			}
+
+			resp := WatchEventResponse{
+				Type:           event.Type.String(),
+				Key:            event.KV.Key,
+				CreateRevision: event.KV.CreateRevision,
+				ModRevision:    event.KV.ModRevision,
+				Version:        event.KV.Version,
+			}
+
+			if event.KV.Value != nil {
+				resp.Value = base64.StdEncoding.EncodeToString(event.KV.Value)
+			}
+
+			if event.PrevKV != nil && event.PrevKV.Value != nil {
+				resp.PrevValue = base64.StdEncoding.EncodeToString(event.PrevKV.Value)
+			}
+
+			data, _ := json.Marshal(resp)
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			flusher.Flush()
+
+		case <-r.Context().Done():
+			s.logger.Printf("Watch cancelled: key=%s", key)
+			return
+		}
+	}
 }

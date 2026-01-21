@@ -10,6 +10,23 @@ import (
 	"sync"
 )
 
+// WatchPublisher is an interface for publishing watch events
+type WatchPublisher interface {
+	Publish(event interface{})
+}
+
+// PutEvent is published when a key is created or updated
+type PutEvent struct {
+	KV     KeyValue
+	PrevKV *KeyValue
+}
+
+// DeleteEvent is published when a key is deleted
+type DeleteEvent struct {
+	Key    string
+	PrevKV KeyValue
+}
+
 // MVCCStore implements a multi-version concurrency control store
 type MVCCStore struct {
 	mu              sync.RWMutex
@@ -24,6 +41,9 @@ type MVCCStore struct {
 
 	// Persistence
 	file *os.File
+
+	// Watch integration (set via SetWatchHub)
+	watchHub WatchPublisher
 }
 
 // NewMVCCStore creates a new MVCCStore with the given file path
@@ -226,7 +246,13 @@ func (m *MVCCStore) Put(key string, value []byte) error {
 // PutWithRevision stores a key-value pair and returns the new revision
 func (m *MVCCStore) PutWithRevision(key string, value []byte) (int64, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+
+	// Capture previous value for watch event
+	var prevKV *KeyValue
+	if existing, ok := m.current[key]; ok {
+		prev := existing
+		prevKV = &prev
+	}
 
 	m.currentRevision++
 	revision := m.currentRevision
@@ -240,10 +266,23 @@ func (m *MVCCStore) PutWithRevision(key string, value []byte) (int64, error) {
 	}
 	if err := m.appendOperation(op); err != nil {
 		m.currentRevision--
+		m.mu.Unlock()
 		return 0, err
 	}
 
 	m.applyPut(key, value, revision)
+
+	// Get the new KV for watch event
+	newKV := m.current[key]
+	watchHub := m.watchHub
+
+	m.mu.Unlock()
+
+	// Publish watch event outside the lock
+	if watchHub != nil {
+		watchHub.Publish(PutEvent{KV: newKV, PrevKV: prevKV})
+	}
+
 	return revision, nil
 }
 
@@ -272,7 +311,9 @@ func (m *MVCCStore) Delete(key string) error {
 // DeleteWithRevision removes a key and returns the revision
 func (m *MVCCStore) DeleteWithRevision(key string) (int64, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+
+	// Capture previous value for watch event
+	prevKV, existed := m.current[key]
 
 	m.currentRevision++
 	revision := m.currentRevision
@@ -284,10 +325,20 @@ func (m *MVCCStore) DeleteWithRevision(key string) (int64, error) {
 	}
 	if err := m.appendOperation(op); err != nil {
 		m.currentRevision--
+		m.mu.Unlock()
 		return 0, err
 	}
 
 	m.applyDelete(key, revision)
+	watchHub := m.watchHub
+
+	m.mu.Unlock()
+
+	// Publish watch event outside the lock
+	if watchHub != nil && existed {
+		watchHub.Publish(DeleteEvent{Key: key, PrevKV: prevKV})
+	}
+
 	return revision, nil
 }
 
@@ -497,4 +548,11 @@ func (m *MVCCStore) Close() error {
 		return m.file.Close()
 	}
 	return nil
+}
+
+// SetWatchHub sets the watch publisher for event notifications
+func (m *MVCCStore) SetWatchHub(hub WatchPublisher) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.watchHub = hub
 }

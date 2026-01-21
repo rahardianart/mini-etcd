@@ -14,6 +14,7 @@ import (
 
 	"github.com/rahardianart/mini-etcd/pkg/server"
 	"github.com/rahardianart/mini-etcd/pkg/store"
+	"github.com/rahardianart/mini-etcd/pkg/watch"
 )
 
 func main() {
@@ -39,16 +40,21 @@ func main() {
 	logger.Printf("Initialized MVCC store at %s", aofPath)
 	logger.Printf("Recovered %d keys from AOF (current revision: %d)", kvStore.RecoveredKeys(), kvStore.CurrentRevision())
 
+	// Initialize WatchHub and connect to store
+	watchHub := watch.NewWatchHub()
+	kvStore.SetWatchHub(watchHub)
+	logger.Printf("Watch mechanism enabled")
+
 	// Create HTTP server
-	srv := server.NewServer(kvStore, logger)
+	srv := server.NewServer(kvStore, watchHub, logger)
 
 	// Configure HTTP server
+	// Note: WriteTimeout is 0 to support SSE streaming for watch
 	httpServer := &http.Server{
-		Addr:         fmt.Sprintf(":%d", *port),
-		Handler:      srv,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:        fmt.Sprintf(":%d", *port),
+		Handler:     srv,
+		ReadTimeout: 10 * time.Second,
+		IdleTimeout: 60 * time.Second,
 	}
 
 	// Start server in goroutine
