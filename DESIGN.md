@@ -587,7 +587,7 @@ cat ./data/mini-etcd.aof
 
 **Current Limitations (to address in later phases):**
 - ~~No MVCC - only current value, no history~~ ✅ Fixed in Phase 2
-- No watch mechanism - clients must poll
+- ~~No watch mechanism - clients must poll~~ ✅ Fixed in Phase 3
 - Single node - no replication or consensus
 - No transactions or atomic operations
 - ~~No range queries~~ ✅ Fixed in Phase 2
@@ -753,11 +753,159 @@ curl -X POST "localhost:8080/compact?revision=2"
 
 ---
 
-### Phase 3: Watch Mechanism
-- [ ] Implement WatchHub
-- [ ] Server-Sent Events for HTTP
-- [ ] Watch with revision parameter
-- [ ] Watch prefix support
+### Phase 3: Watch Mechanism ✅ COMPLETE
+- [x] Implement WatchHub
+- [x] Server-Sent Events for HTTP
+- [x] Watch with revision parameter
+- [x] Watch prefix support
+
+#### Phase 3 Implementation Details
+
+**Files Created/Modified:**
+```
+pkg/watch/event.go      # WatchEvent and EventType definitions
+pkg/watch/watcher.go    # Watcher struct with event channel
+pkg/watch/hub.go        # WatchHub for managing watchers and dispatch
+pkg/store/mvcc.go       # Added WatchPublisher integration
+pkg/server/http.go      # Added SSE endpoint for watch
+cmd/server/main.go      # Integrated WatchHub with MVCCStore
+```
+
+**Architecture:**
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                    Phase 3 Architecture                           │
+│                                                                   │
+│  ┌─────────────┐     ┌─────────────┐     ┌────────────────────┐  │
+│  │   HTTP      │────►│  MVCCStore  │────►│    WatchHub        │  │
+│  │   Server    │     │             │     │                    │  │
+│  └─────────────┘     └─────────────┘     │  ┌──────────────┐  │  │
+│         │                   │            │  │ exactWatchers│  │  │
+│         │                   │ Publish()  │  │ (key→watcher)│  │  │
+│         │                   └───────────►│  └──────────────┘  │  │
+│         │                                │  ┌──────────────┐  │  │
+│         │   SSE /watch/{key}             │  │prefixWatchers│  │  │
+│         └───────────────────────────────►│  │(prefix→watch)│  │  │
+│                                          │  └──────────────┘  │  │
+│                                          └────────────────────┘  │
+│                                                   │               │
+│                                                   ▼               │
+│                                          ┌────────────────┐       │
+│                                          │   Watchers     │       │
+│                                          │  (eventCh)     │       │
+│                                          └────────────────┘       │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+**Key Data Structures:**
+
+```go
+// EventType represents the type of watch event
+type EventType int
+
+const (
+    EventPut EventType = iota
+    EventDelete
+)
+
+// WatchEvent represents a change notification sent to watchers
+type WatchEvent struct {
+    Type   EventType       `json:"type"`
+    KV     store.KeyValue  `json:"kv"`
+    PrevKV *store.KeyValue `json:"prev_kv,omitempty"`
+}
+
+// Watcher represents a single watch subscription
+type Watcher struct {
+    ID       int64
+    Key      string
+    Prefix   bool
+    StartRev int64
+    eventCh  chan WatchEvent
+    cancelCh chan struct{}
+}
+
+// WatchHub manages all watch subscriptions
+type WatchHub struct {
+    exactWatchers  map[string]map[int64]*Watcher  // key → watchers
+    prefixWatchers map[string]map[int64]*Watcher  // prefix → watchers
+    eventCh        chan WatchEvent                 // event dispatch queue
+}
+```
+
+**API Endpoints (New):**
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/watch/{key}` | SSE stream for exact key changes |
+| GET | `/watch/{key}?prefix=true` | SSE stream for prefix changes |
+| GET | `/watch/{key}?revision=N` | Watch starting from revision N |
+
+**SSE Event Format:**
+```
+event: PUT
+data: {"type":"PUT","kv":{"key":"user/1","value":"YWxpY2U=","create_revision":1,"mod_revision":5,"version":3},"prev_kv":{"key":"user/1","value":"b2xk","create_revision":1,"mod_revision":3,"version":2}}
+
+event: DELETE
+data: {"type":"DELETE","kv":{"key":"user/1"},"prev_kv":{"key":"user/1","value":"YWxpY2U=","create_revision":1,"mod_revision":5,"version":3}}
+```
+
+**Usage Examples:**
+
+```bash
+# Terminal 1: Start watching a key
+curl -N "http://localhost:8080/watch/user/1"
+
+# Terminal 2: Start watching a prefix
+curl -N "http://localhost:8080/watch/user/?prefix=true"
+
+# Terminal 3: Watch from specific revision (replay + live)
+curl -N "http://localhost:8080/watch/user/1?revision=5"
+
+# Terminal 4: Make changes
+curl -X PUT localhost:8080/kv/user/1 -d "alice"
+curl -X PUT localhost:8080/kv/user/2 -d "bob"
+curl -X DELETE localhost:8080/kv/user/1
+
+# Watchers receive real-time SSE events!
+```
+
+**Key Features:**
+
+1. **Exact Key Watch** - Subscribe to changes on a specific key
+2. **Prefix Watch** - Subscribe to all keys matching a prefix (e.g., `user/`)
+3. **Revision-based Watch** - Start watching from a specific revision to replay history
+4. **PrevKV Support** - Events include the previous value for comparison
+5. **Non-blocking Dispatch** - Slow consumers don't block event delivery
+
+**Integration with MVCCStore:**
+
+```go
+// MVCCStore publishes events on Put/Delete
+func (m *MVCCStore) PutWithRevision(key string, value []byte) (int64, error) {
+    // ... apply change ...
+
+    // Publish event to watchers
+    if m.watchHub != nil {
+        m.watchHub.Publish(PutEvent{KV: newKV, PrevKV: prevKV})
+    }
+    return revision, nil
+}
+```
+
+**What We Learned in Phase 3:**
+- Pub/Sub patterns for real-time notifications
+- Server-Sent Events (SSE) for HTTP streaming
+- Fan-out event dispatch to multiple subscribers
+- Channel-based concurrent communication in Go
+- Graceful watcher cleanup and cancellation
+
+**Current Limitations (to address in later phases):**
+- Single node - watchers only see local changes
+- No persistent watch state - reconnection loses position
+- No watch ID for client-side correlation
+
+---
 
 ### Phase 4: Raft Consensus (The Big One)
 - [ ] Implement Raft state machine
