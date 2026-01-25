@@ -907,13 +907,101 @@ func (m *MVCCStore) PutWithRevision(key string, value []byte) (int64, error) {
 
 ---
 
-### Phase 4: Raft Consensus (The Big One)
-- [ ] Implement Raft state machine
-- [ ] Leader election
-- [ ] Log replication
-- [ ] AppendEntries RPC
-- [ ] RequestVote RPC
-- [ ] Commit index advancement
+### Phase 4: Raft Consensus (The Big One) ✅ COMPLETE
+- [x] Implement Raft state machine
+- [x] Leader election
+- [x] Log replication
+- [x] AppendEntries RPC
+- [x] RequestVote RPC
+- [x] Commit index advancement
+
+#### Phase 4 Implementation Details
+
+**Files Created:**
+```
+pkg/raft/state.go       # NodeState enum (Follower, Candidate, Leader)
+pkg/raft/log.go         # Log entry management
+pkg/raft/config.go      # Cluster configuration
+pkg/raft/rpc.go         # RequestVote and AppendEntries messages
+pkg/raft/transport.go   # HTTP transport for Raft RPCs
+pkg/raft/raft.go        # Main RaftNode implementation
+pkg/raft/persist.go     # State persistence (file and memory)
+```
+
+**Architecture:**
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                         RaftNode                                  │
+│                                                                   │
+│  ┌────────────────┐  ┌────────────────┐  ┌────────────────────┐  │
+│  │ Persistent     │  │ Volatile       │  │ Leader-only        │  │
+│  │ ─────────────  │  │ ─────────────  │  │ ─────────────      │  │
+│  │ currentTerm    │  │ state          │  │ nextIndex[]        │  │
+│  │ votedFor       │  │ commitIndex    │  │ matchIndex[]       │  │
+│  │ log[]          │  │ lastApplied    │  │                    │  │
+│  └────────────────┘  └────────────────┘  └────────────────────┘  │
+│                                                                   │
+│  ┌──────────────┐  ┌──────────────┐  ┌────────────────────────┐  │
+│  │   Timers     │  │  Transport   │  │    Apply Channel       │  │
+│  │ ───────────  │  │ ───────────  │  │ ─────────────────────  │  │
+│  │ election     │  │ HTTP RPCs    │  │ applyCh → MVCCStore    │  │
+│  │ heartbeat    │  │ /raft/vote   │  │                        │  │
+│  │              │  │ /raft/append │  │                        │  │
+│  └──────────────┘  └──────────────┘  └────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+**Key Features:**
+
+1. **State Machine** - Full Follower → Candidate → Leader transitions
+2. **Leader Election** - Randomized timeouts, majority voting
+3. **Log Replication** - Entries replicated via AppendEntries RPC
+4. **Consistency Checks** - PrevLogIndex/PrevLogTerm verification
+5. **Commit Advancement** - Commit on majority replication
+6. **Persistence** - Term, votedFor, and log survive restarts
+
+**Usage Example:**
+
+```go
+// Create Raft node
+config := raft.DefaultConfig("node1", ":8080", []string{"node2:8080", "node3:8080"})
+transport := raft.NewHTTPTransport(":8080")
+persister, _ := raft.NewFilePersister("./data", "node1")
+
+node, _ := raft.NewRaftNode(config, transport, persister)
+node.Start()
+
+// Apply committed entries to state machine
+go func() {
+    for msg := range node.ApplyCh() {
+        switch msg.Command.Type {
+        case raft.CmdPut:
+            store.Put(msg.Command.Key, msg.Command.Value)
+        case raft.CmdDelete:
+            store.Delete(msg.Command.Key)
+        }
+    }
+}()
+
+// Propose commands (only works on leader)
+if node.IsLeader() {
+    node.Propose(raft.Command{Type: raft.CmdPut, Key: "foo", Value: []byte("bar")})
+}
+```
+
+**What We Learned in Phase 4:**
+- Distributed consensus and the Raft algorithm
+- Leader election with randomized timeouts
+- Log replication and consistency
+- RPC communication between nodes
+- State machine replication pattern
+
+**Current Limitations (to address in later phases):**
+- Server integration not complete - Raft module is standalone
+- No client request forwarding to leader
+- No cluster membership changes
+
+---
 
 ### Phase 5: WAL and Durability
 - [ ] Write-ahead log implementation
